@@ -26,9 +26,10 @@ from openpyxl.styles import Font, PatternFill
 # ================= CONFIGURATION =================
 TB_URL = "https://cranes.asia/"
 TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
-PAGE_SIZE = 500              # readings per key per API response
-WINDOW_DAYS = 7              # fewer empty-period checks; use 1 if server queries are slow
-REQUEST_DELAY_SECONDS = 0.5 # minimum pause before each GET
+PAGE_SIZE = 10000            # readings per key per API response (turun ke 2000 kalau server bagi 500/timeout)
+KEYS_PER_REQUEST = 50        # berapa key diminta sekali gus dalam satu request
+WINDOW_DAYS = 31             # satu window = satu bulan penuh; pagination dah handle data banyak
+REQUEST_DELAY_SECONDS = 0.1  # minimum pause before each GET
 MAX_ATTEMPTS = 4
 SKIP_COMPLETED_MONTHS = True
 RECHECK_NO_DATA_MONTHS = True # recheck in case historical data was added
@@ -188,8 +189,6 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
     start_requests = tb.requests_count
     t0 = time.monotonic()
     total_windows = (end - start).days // WINDOW_DAYS + ((end - start).days % WINDOW_DAYS != 0)
-    total_jobs = total_windows * len(keys)
-    finished_jobs = 0
     last_print = 0
     try:
         window_start = start
@@ -199,52 +198,54 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
             window_end = min(window_start + timedelta(days=WINDOW_DAYS), end)
             begin = int(window_start.timestamp() * 1000)
             finish = int(window_end.timestamp() * 1000) - 1
-            for ki, key in enumerate(keys, start=1):
-                cursor = begin
-                key_pages = 0
-                while cursor <= finish:
-                    payload = tb.get(
-                        f"/api/plugins/telemetry/DEVICE/{device_id}/values/timeseries",
-                        {"keys": key, "startTs": cursor, "endTs": finish,
-                         "limit": PAGE_SIZE, "agg": "NONE", "orderBy": "ASC"},
-                    )
-                    points = payload.get(key, [])
-                    if not points:
-                        break
-                    ts_list = [int(p["ts"]) for p in points]
-                    if ts_list != sorted(ts_list) or ts_list[0] < cursor or ts_list[-1] > finish:
-                        raise RuntimeError(f"Unexpected API timestamp ordering for {key}")
-                    if len(points) >= PAGE_SIZE and ts_list.count(ts_list[-1]) > 1:
-                        raise RuntimeError(f"Unsafe page boundary (same timestamp repeated): {key}")
-                    db.executemany(
-                        "INSERT OR REPLACE INTO readings(ts,key,value) VALUES (?,?,?)",
-                        [(int(p["ts"]), key, json.dumps(p.get("value"), ensure_ascii=False)) for p in points],
-                    )
-                    downloaded += len(points)
-                    page_count += 1
-                    key_pages += 1
-                    next_cursor = ts_list[-1] + 1
-                    if next_cursor <= cursor:
-                        raise RuntimeError(f"Pagination did not advance: {key}")
-                    cursor = next_cursor
-                    now = time.monotonic()
-                    if now - last_print >= PROGRESS_INTERVAL_SECONDS:
-                        pct = 100 * finished_jobs / total_jobs
-                        print(f"  {calendar.month_name[month]} ~{pct:5.1f}% | window {win}/{total_windows} "
-                              f"| key {ki}/{len(keys)}: {key[:35]} | "
-                              f"pages {key_pages} | values {downloaded:,} "
-                              f"| API {tb.requests_count - start_requests:,} "
-                              f"| {int(now-t0)}s", flush=True)
-                        last_print = now
-                    if len(points) < PAGE_SIZE:
-                        break
-                finished_jobs += 1
-                if ki % 10 == 0 or ki == len(keys):
-                    db.commit()
+            # Each key remembers the next timestamp it still needs. Keys that share the
+            # same cursor (usually all of them, since a device sends its keys together)
+            # are fetched in ONE request instead of one request per key.
+            cursors = {key: begin for key in keys}
+            while cursors:
+                groups = {}
+                for key, cur in cursors.items():
+                    groups.setdefault(cur, []).append(key)
+                cursors = {}
+                for cur, group in sorted(groups.items()):
+                    for i in range(0, len(group), KEYS_PER_REQUEST):
+                        chunk = group[i:i + KEYS_PER_REQUEST]
+                        payload = tb.get(
+                            f"/api/plugins/telemetry/DEVICE/{device_id}/values/timeseries",
+                            {"keys": ",".join(chunk), "startTs": cur, "endTs": finish,
+                             "limit": PAGE_SIZE, "agg": "NONE", "orderBy": "ASC"},
+                        )
+                        page_count += 1
+                        for key in chunk:
+                            points = payload.get(key, [])
+                            if not points:
+                                continue  # no (more) data for this key in this window
+                            ts_list = [int(p["ts"]) for p in points]
+                            if ts_list != sorted(ts_list) or ts_list[0] < cur or ts_list[-1] > finish:
+                                raise RuntimeError(f"Unexpected API timestamp ordering for {key}")
+                            if len(points) >= PAGE_SIZE and ts_list.count(ts_list[-1]) > 1:
+                                raise RuntimeError(f"Unsafe page boundary (same timestamp repeated): {key}")
+                            db.executemany(
+                                "INSERT OR REPLACE INTO readings(ts,key,value) VALUES (?,?,?)",
+                                [(ts, key, json.dumps(p.get("value"), ensure_ascii=False))
+                                 for ts, p in zip(ts_list, points)],
+                            )
+                            downloaded += len(points)
+                            if len(points) >= PAGE_SIZE:  # page full -> more data may remain
+                                if ts_list[-1] + 1 <= cur:
+                                    raise RuntimeError(f"Pagination did not advance: {key}")
+                                cursors[key] = ts_list[-1] + 1
+                        now = time.monotonic()
+                        if now - last_print >= PROGRESS_INTERVAL_SECONDS:
+                            reached = datetime.fromtimestamp(cur / 1000, tz=TIMEZONE).strftime("%d %b %H:%M")
+                            print(f"  {calendar.month_name[month]} | window {win}/{total_windows} "
+                                  f"| up to {reached} | values {downloaded:,} "
+                                  f"| API {tb.requests_count - start_requests:,} "
+                                  f"| {int(now-t0)}s", flush=True)
+                            last_print = now
+                db.commit()
             window_start = window_end
-            db.commit()
-            print(f"  {calendar.month_name[month]} ~{100 * finished_jobs / total_jobs:5.1f}% "
-                  f"| window {win}/{total_windows} done | values {downloaded:,} "
+            print(f"  {calendar.month_name[month]} | window {win}/{total_windows} done | values {downloaded:,} "
                   f"| API {tb.requests_count-start_requests:,} | {int(time.monotonic()-t0)}s", flush=True)
         count = db.execute("SELECT COUNT(DISTINCT ts) FROM readings").fetchone()[0]
         if count == 0:
@@ -303,7 +304,7 @@ def main():
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "ALL_KEYS.txt").write_text("\n".join(keys) + "\n", encoding="utf-8")
         print(f"\nOutput: {out_dir.resolve()}")
-        print(f"{len(keys)} total keys | {PAGE_SIZE} readings/page | "
+        print(f"{len(keys)} total keys | {PAGE_SIZE} readings/page | up to {KEYS_PER_REQUEST} keys/request | "
               f"{WINDOW_DAYS}-day windows | {REQUEST_DELAY_SECONDS}s delay | 1 request at a time")
         summary_path = out_dir / "MONTHLY_SUMMARY.csv"
         results = {}
