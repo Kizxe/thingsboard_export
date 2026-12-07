@@ -1,4 +1,5 @@
 exports/
+exports_bulk/
 __pycache__/
 *.sqlite
 .venv/
