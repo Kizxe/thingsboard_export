@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import requests
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 
 # ================= CONFIGURATION =================
@@ -146,7 +147,9 @@ def safe_excel(raw):
         return raw
     if isinstance(raw, (dict, list)):
         raw = json.dumps(raw, ensure_ascii=False)
-    val = str(raw)
+    # Device strings can carry hidden control characters (e.g. a trailing NUL byte)
+    # that Excel rejects with IllegalCharacterError; drop them.
+    val = ILLEGAL_CHARACTERS_RE.sub("", str(raw))
     # Prevent untrusted device values from becoming spreadsheet formulas.
     if val.lstrip().startswith(("=", "+", "-", "@")) and not _PLAIN_NUMBER.fullmatch(val.strip()):
         return "'" + val
@@ -197,7 +200,7 @@ def save_xlsx(db, keys, year, month, output):
         sheet = book.create_sheet(f"{calendar.month_abbr[month]}_{sheet_number}")
         title_cells = []
         for value in ["Timestamp (Malaysia)", "Timestamp (Unix ms)"] + keys:
-            cell = WriteOnlyCell(sheet, value=value)
+            cell = WriteOnlyCell(sheet, value=ILLEGAL_CHARACTERS_RE.sub("", value))
             cell.font = Font(color="FFFFFF", bold=True)
             cell.fill = PatternFill("solid", fgColor="176B74")
             title_cells.append(cell)
