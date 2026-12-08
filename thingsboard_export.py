@@ -30,23 +30,23 @@ from openpyxl.styles import Font, PatternFill
 TB_URL = "https://cranes.asia/"
 TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
 PAGE_SIZE = 1000             # readings per key per API response
-KEYS_PER_REQUEST = 5         # berapa key diminta sekali gus dalam satu request
-# Adaptive window: mula dengan WINDOW_HOURS_START. Kalau server bagi 500 "Request timeout",
-# window dibahagi dua dan window yang sama dicuba semula. Lepas beberapa kali berjaya
-# berturut-turut, window dibesarkan balik (tak lebih WINDOW_HOURS_MAX).
+KEYS_PER_REQUEST = 5         # how many keys are requested together in one request
+# Adaptive window: start with WINDOW_HOURS_START. If the server returns 500 "Request timeout",
+# the window is halved and the same window is retried. After several successes in a row,
+# the window grows again (never above WINDOW_HOURS_MAX).
 WINDOW_HOURS_START = 24
-WINDOW_HOURS_MIN = 0.25      # 15 minit; kalau ni pun timeout, server memang tak larat
+WINDOW_HOURS_MIN = 0.25      # 15 minutes; if even this times out, the server really can't cope
 WINDOW_HOURS_MAX = 24 * 7
-GROW_AFTER_SUCCESSES = 3     # berapa window berjaya berturut-turut sebelum besarkan window
-TIMEOUT_COOLDOWN_SECONDS = 5 # rehat sekejap lepas timeout supaya server bernafas
+GROW_AFTER_SUCCESSES = 3     # successful windows in a row before the window is enlarged
+TIMEOUT_COOLDOWN_SECONDS = 5 # short pause after a timeout so the server can recover
 REQUEST_DELAY_SECONDS = 0.1  # minimum pause before each GET
 MAX_ATTEMPTS = 4
 SKIP_COMPLETED_MONTHS = True
 RECHECK_NO_DATA_MONTHS = True # recheck in case historical data was added
 PROGRESS_INTERVAL_SECONDS = 12
 EXCEL_MAX_ROWS = 1_048_576   # including the header
-STAGING_DIR = None           # folder untuk temp SQLite; None = temp folder internal SSD (laju)
-SQLITE_CACHE_MB = 32         # RAM untuk cache SQLite (test: 16 vs 256 MB takde beza laju atas SSD)
+STAGING_DIR = None           # folder for the temp SQLite DB; None = system temp folder on the internal SSD (fast)
+SQLITE_CACHE_MB = 32         # RAM for the SQLite cache (tested: 16 vs 256 MB made no speed difference on SSD)
 # =================================================
 
 
