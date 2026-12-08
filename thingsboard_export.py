@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import requests
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 
 # ================= CONFIGURATION =================
@@ -30,26 +31,15 @@ TB_URL = "https://cranes.asia/"
 TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
 PAGE_SIZE = 1000             # readings per key per API response
 KEYS_PER_REQUEST = 5         # berapa key diminta sekali gus dalam satu request
-# Bajet point setiap request (= 5 key x 1000 sebelum ni). Kalau request cuma ada 1-2 key
-# (key yang timestamp dia lain dari key lain), limit setiap key dinaikkan supaya satu request
-# tetap bawa sampai 5000 point, bukan 1000 je. Beban server setiap request kekal sama.
-POINTS_PER_REQUEST = PAGE_SIZE * KEYS_PER_REQUEST
-# Awal setiap bulan: check key mana yang ada data (limit=1 untuk sebulan penuh), lepas tu
-# key kosong tak ditanya lagi dalam setiap window. Kolum XLSX tetap semua key.
-PROBE_EMPTY_KEYS = True
-PROBE_KEYS_PER_REQUEST = 20
 # Adaptive window: mula dengan WINDOW_HOURS_START. Kalau server bagi 500 "Request timeout",
 # window dibahagi dua dan window yang sama dicuba semula. Lepas beberapa kali berjaya
-# berturut-turut, window dibesarkan balik (tak lebih WINDOW_HOURS_MAX). Saiz yang timeout
-# jadi had (ceiling); lepas RECOVER_CEILING_AFTER window berjaya tanpa timeout, had tu
-# dinaikkan semula supaya window boleh besar balik bila server dah lega.
+# berturut-turut, window dibesarkan balik (tak lebih WINDOW_HOURS_MAX).
 WINDOW_HOURS_START = 24
 WINDOW_HOURS_MIN = 0.25      # 15 minit; kalau ni pun timeout, server memang tak larat
 WINDOW_HOURS_MAX = 24 * 7
 GROW_AFTER_SUCCESSES = 3     # berapa window berjaya berturut-turut sebelum besarkan window
-RECOVER_CEILING_AFTER = 10   # berapa window berjaya tanpa timeout sebelum cuba saiz besar semula
 TIMEOUT_COOLDOWN_SECONDS = 5 # rehat sekejap lepas timeout supaya server bernafas
-REQUEST_DELAY_SECONDS = 0    # dulu 0.1s: separuh masa habis tidur. Naikkan balik kalau server bagi 429
+REQUEST_DELAY_SECONDS = 0.1  # minimum pause before each GET
 MAX_ATTEMPTS = 4
 SKIP_COMPLETED_MONTHS = True
 RECHECK_NO_DATA_MONTHS = True # recheck in case historical data was added
@@ -134,8 +124,7 @@ class ThingsBoard:
                 return response.json()
             except requests.Timeout:
                 raise ServerTimeout(path)
-            except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
-                # ChunkedEncodingError = sambungan putus tengah jalan (IncompleteRead); cuba lagi.
+            except requests.ConnectionError:
                 if attempt == MAX_ATTEMPTS:
                     raise
                 time.sleep(min(60, 2 ** attempt))
@@ -158,7 +147,9 @@ def safe_excel(raw):
         return raw
     if isinstance(raw, (dict, list)):
         raw = json.dumps(raw, ensure_ascii=False)
-    val = str(raw)
+    # Device strings can carry hidden control characters (e.g. a trailing NUL byte)
+    # that Excel rejects with IllegalCharacterError; drop them.
+    val = ILLEGAL_CHARACTERS_RE.sub("", str(raw))
     # Prevent untrusted device values from becoming spreadsheet formulas.
     if val.lstrip().startswith(("=", "+", "-", "@")) and not _PLAIN_NUMBER.fullmatch(val.strip()):
         return "'" + val
@@ -209,7 +200,7 @@ def save_xlsx(db, keys, year, month, output):
         sheet = book.create_sheet(f"{calendar.month_abbr[month]}_{sheet_number}")
         title_cells = []
         for value in ["Timestamp (Malaysia)", "Timestamp (Unix ms)"] + keys:
-            cell = WriteOnlyCell(sheet, value=value)
+            cell = WriteOnlyCell(sheet, value=ILLEGAL_CHARACTERS_RE.sub("", value))
             cell.font = Font(color="FFFFFF", bold=True)
             cell.fill = PatternFill("solid", fgColor="176B74")
             title_cells.append(cell)
@@ -247,31 +238,6 @@ def save_xlsx(db, keys, year, month, output):
     return rows_written
 
 
-def find_active_keys(tb, device_id, keys, begin, finish, month_name):
-    """Return the keys that have at least one reading in [begin, finish].
-
-    One light request (limit=1) per group of keys for the whole month. If the server
-    times out on a group, every key in that group is kept, so no data can be skipped.
-    """
-    active = set()
-    for i in range(0, len(keys), PROBE_KEYS_PER_REQUEST):
-        chunk = keys[i:i + PROBE_KEYS_PER_REQUEST]
-        try:
-            payload = tb.get(
-                f"/api/plugins/telemetry/DEVICE/{device_id}/values/timeseries",
-                {"keys": ",".join(chunk), "startTs": begin, "endTs": finish,
-                 "limit": 1, "agg": "NONE", "orderBy": "ASC"},
-            )
-        except ServerTimeout:
-            active.update(chunk)  # tak pasti -> anggap ada data
-            continue
-        active.update(key for key in chunk if payload.get(key))
-    ordered = [key for key in keys if key in active]
-    print(f"  {month_name} | key ada data: {len(ordered)}/{len(keys)} "
-          f"(key kosong tak ditanya lagi bulan ni)", flush=True)
-    return ordered
-
-
 def export_month(tb, device_id, year, month, keys, out_dir, label):
     start, end = month_bounds(year, month)
     out_file = out_dir / f"TB_{device_id[:8]}_{year}_{month:02d}.xlsx"
@@ -291,15 +257,10 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
     max_window = timedelta(hours=WINDOW_HOURS_MAX)
     month_seconds = (end - start).total_seconds()
     try:
-        fetch_keys = keys
-        if PROBE_EMPTY_KEYS:
-            fetch_keys = find_active_keys(tb, device_id, keys, int(start.timestamp() * 1000),
-                                          int(end.timestamp() * 1000) - 1, calendar.month_name[month])
         window_start = start
         win = 0
         streak = 0
-        calm = 0              # successful windows since the last timeout or ceiling lift
-        ceiling = max_window  # largest window allowed; lowered on timeout, lifted again when calm
+        ceiling = max_window  # never grow back to a window size that already timed out
         while window_start < end:
             window_end = min(window_start + window, end)
             begin = int(window_start.timestamp() * 1000)
@@ -309,7 +270,7 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
                 # Each key remembers the next timestamp it still needs. Keys that share the
                 # same cursor (usually all of them, since a device sends its keys together)
                 # are fetched in ONE request instead of one request per key.
-                cursors = {key: begin for key in fetch_keys}
+                cursors = {key: begin for key in keys}
                 while cursors:
                     groups = {}
                     for key, cur in cursors.items():
@@ -318,11 +279,10 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
                     for cur, group in sorted(groups.items()):
                         for i in range(0, len(group), KEYS_PER_REQUEST):
                             chunk = group[i:i + KEYS_PER_REQUEST]
-                            limit = max(PAGE_SIZE, POINTS_PER_REQUEST // len(chunk))
                             payload = tb.get(
                                 f"/api/plugins/telemetry/DEVICE/{device_id}/values/timeseries",
                                 {"keys": ",".join(chunk), "startTs": cur, "endTs": finish,
-                                 "limit": limit, "agg": "NONE", "orderBy": "ASC"},
+                                 "limit": PAGE_SIZE, "agg": "NONE", "orderBy": "ASC"},
                             )
                             page_count += 1
                             for key in chunk:
@@ -332,10 +292,7 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
                                 ts_list = [int(p["ts"]) for p in points]
                                 if ts_list != sorted(ts_list) or ts_list[0] < cur or ts_list[-1] > finish:
                                     raise RuntimeError(f"Unexpected API timestamp ordering for {key}")
-                                # Anggap page mungkin penuh bila >= PAGE_SIZE (bukan >= limit): kalau server
-                                # diam-diam potong limit besar, kita tetap minta page seterusnya. Selamat.
-                                page_maybe_full = len(points) >= PAGE_SIZE
-                                if page_maybe_full and ts_list.count(ts_list[-1]) > 1:
+                                if len(points) >= PAGE_SIZE and ts_list.count(ts_list[-1]) > 1:
                                     raise RuntimeError(f"Unsafe page boundary (same timestamp repeated): {key}")
                                 key_id = key_index[key]
                                 db.executemany(
@@ -344,7 +301,7 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
                                      for ts, p in zip(ts_list, points)],
                                 )
                                 win_values += len(points)
-                                if page_maybe_full:  # page (mungkin) penuh -> ada lagi data
+                                if len(points) >= PAGE_SIZE:  # page full -> more data may remain
                                     if ts_list[-1] + 1 <= cur:
                                         raise RuntimeError(f"Pagination did not advance: {key}")
                                     cursors[key] = ts_list[-1] + 1
@@ -362,7 +319,6 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
                 # same (ts, key) pairs with INSERT OR REPLACE. Only the counter is rolled back.
                 db.commit()
                 streak = 0
-                calm = 0
                 if window <= min_window:
                     raise RuntimeError(f"Server still times out with a {fmt_window(window)} window; "
                                        "server overloaded, try again later")
@@ -377,11 +333,6 @@ def export_month(tb, device_id, year, month, keys, out_dir, label):
             downloaded += win_values
             window_start = window_end
             streak += 1
-            calm += 1
-            if calm >= RECOVER_CEILING_AFTER and window >= ceiling and ceiling < max_window:
-                # Server has been fine for a while: allow probing a bigger window again.
-                ceiling = min(max_window, ceiling * 2)
-                calm = 0
             if streak >= GROW_AFTER_SUCCESSES and window < ceiling:
                 window = min(ceiling, window * 2)
                 streak = 0
